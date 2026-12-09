@@ -19,108 +19,67 @@
 NxCrypto::NxCrypto(char* crypto, char* tweak)
 {
     sector_size = CLUSTER_SIZE;
-    ctx_crypto = EVP_CIPHER_CTX_new();
-    ctx_tweak = EVP_CIPHER_CTX_new();
 
-    crypto_key = hex_string::decode(crypto);
-    tweak_key = hex_string::decode(tweak);    
+    std::vector<unsigned char> crypto_key = hex_string::decode(crypto);
+    std::vector<unsigned char> tweak_key = hex_string::decode(tweak); 
+
+    assert(crypto_key.size() == 16);
+    assert(tweak_key.size() == 16);
+
+    unsigned char key[32];
+    memcpy(key + 0, crypto_key.data(), 16);
+    memcpy(key + 16, tweak_key.data(), 16);
+
+    ectx = EVP_CIPHER_CTX_new();
+    assert(ectx);
+    assert(EVP_EncryptInit_ex(ectx, EVP_aes_128_xts(), nullptr, key, nullptr));
+    assert(EVP_CIPHER_CTX_set_padding(ectx, 0));
+
+    dctx = EVP_CIPHER_CTX_new();
+    assert(dctx);
+    assert(EVP_DecryptInit_ex(dctx, EVP_aes_128_xts(), nullptr, key, nullptr));
+    assert(EVP_CIPHER_CTX_set_padding(dctx, 0));
 }
+
 NxCrypto::~NxCrypto()
 {
-    EVP_CIPHER_CTX_free(ctx_crypto);
-    EVP_CIPHER_CTX_free(ctx_tweak);
-    crypto_key.clear();
-    tweak_key.clear();
+    EVP_CIPHER_CTX_free(ectx);
+    EVP_CIPHER_CTX_free(dctx);
 }
 
-void NxCrypto::createCtx()
+// Create tweak
+void NxCrypto::create_tweak(unsigned char* tweak, size_t offset)
 {
-    EVP_CIPHER_CTX_free(ctx_crypto);
-    EVP_CIPHER_CTX_free(ctx_tweak);
-    ctx_crypto = EVP_CIPHER_CTX_new();
-    ctx_tweak = EVP_CIPHER_CTX_new();
-}
+    uint64_t roffset = _byteswap_uint64(offset);
 
-// Create & encrypt tweak
-void NxCrypto::create_tweak(unsigned char* tweak, size_t offset) 
-{
-    int outl, outl2;
-    
     memset(tweak, 0, 16);
-    for (int i = 0; i < sizeof(size_t); i++)
-        tweak[15 - i] = ((unsigned char*)&offset)[i];
-
-    assert(EVP_EncryptInit(ctx_tweak, EVP_aes_128_ecb(), tweak_key.data(), nullptr));
-    assert(EVP_CIPHER_CTX_set_padding(ctx_tweak, 0));
-    assert(EVP_EncryptUpdate(ctx_tweak, tweak, &outl, tweak, 16));
-    assert(EVP_EncryptFinal(ctx_tweak, &tweak[outl], &outl2));
-    assert(outl + outl2 == 16);
-}
-
-// Apply the tweak
-void NxCrypto::apply_tweak(const unsigned char* tweak, unsigned char* data, size_t data_len) 
-{
-    unsigned char buf[16];
-    memcpy(buf, tweak, sizeof(buf));
-
-    for (size_t i = 0; i < data_len; i += 16) 
-    {
-        for (int j = 0; j < 16; j++) 
-            data[i + j] ^= buf[j];
-
-        bool last_high = (bool)(buf[15] & 0x80);
-        for (int j = 15; j > 0; j--)
-            buf[j] = (unsigned char)(((buf[j] << 1) & ~1) | (buf[j - 1] & 0x80 ? 1 : 0));
-
-        buf[0] = (unsigned char)(((buf[0] << 1) & ~1) ^ (last_high ? 0x87 : 0));
-    }
+    memcpy(tweak + 16 - sizeof(roffset), &roffset, sizeof(roffset));
 }
 
 // XTS-AES decrypt cluster
 void NxCrypto::decrypt(unsigned char* data, size_t offset) 
 {
     int outl, outl2;
+
     unsigned char tweak[16];
-
-    createCtx();
     create_tweak(tweak, offset);
-    apply_tweak(tweak, data, sector_size);
 
-    assert(EVP_DecryptInit(ctx_crypto, EVP_aes_128_ecb(), crypto_key.data(), nullptr));
-    assert(EVP_CIPHER_CTX_set_padding(ctx_crypto, 0));
-    assert(EVP_DecryptUpdate(ctx_crypto, data, &outl, data, (int)sector_size));
-    assert(EVP_DecryptFinal(ctx_crypto, &data[outl], &outl2));
+    assert(EVP_DecryptInit_ex(dctx, nullptr, nullptr, nullptr, tweak));
+    assert(EVP_DecryptUpdate(dctx, data, &outl, data, (int)sector_size));
+    assert(EVP_DecryptFinal(dctx, &data[outl], &outl2));
     assert(outl + outl2 == sector_size);
-
-    apply_tweak(tweak, data, sector_size);
-    /*
-    std::string ck;
-    for (unsigned char c : crypto_key) ck.append(hexStr(&c, 1));
-    printf("NxCrypto::decrypt(%d) crypt = %s\n", offset, ck.c_str());
-    */
 }
 
 // XTS-AES encrypt cluster
 void NxCrypto::encrypt(unsigned char* data, size_t offset) 
 {    
     int outl, outl2;
+
     unsigned char tweak[16];
-
-    createCtx();
     create_tweak(tweak, offset);
-    apply_tweak(tweak, data, sector_size);
 
-    assert(EVP_EncryptInit(ctx_crypto, EVP_aes_128_ecb(), crypto_key.data(), nullptr));
-    assert(EVP_CIPHER_CTX_set_padding(ctx_crypto, 0));
-    assert(EVP_EncryptUpdate(ctx_crypto, data, &outl, data, (int)sector_size));
-    assert(EVP_EncryptFinal(ctx_crypto, &data[outl], &outl2));
+    assert(EVP_EncryptInit_ex(ectx, nullptr, nullptr, nullptr, tweak));
+    assert(EVP_EncryptUpdate(ectx, data, &outl, data, (int)sector_size));
+    assert(EVP_EncryptFinal(ectx, &data[outl], &outl2));
     assert(outl + outl2 == sector_size);
-
-    apply_tweak(tweak, data, sector_size);
-
-    /*
-    std::string ck;
-    for (unsigned char c : crypto_key) ck.append(hexStr(&c, 1));
-    printf("NxCrypto::encrypt(%d) crypt = %s\n", offset, ck.c_str());
-    */
 }
